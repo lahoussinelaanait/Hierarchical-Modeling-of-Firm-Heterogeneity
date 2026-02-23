@@ -1,0 +1,101 @@
+import pandas as pd
+import numpy as np
+import statsmodels.api as sm
+import matplotlib.pyplot as plt
+import seaborn as sns
+import os
+from google.colab import drive
+
+# 1. CONFIGURATION
+if not os.path.exists('/content/drive'):
+    drive.mount('/content/drive')
+
+PATHS = {
+    "CHINA": "/content/drive/MyDrive/company_china_RMB_295.csv",
+    "WEST": "/content/drive/MyDrive/company_west_312_sans_doublons.csv"
+}
+OUTPUT_DIR = '/content/drive/MyDrive/Mediation_Results_Final'
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# 2. STATS ENGINE
+def get_mediation_stats(data, X, M, Y):
+    ma = sm.OLS(data[M], sm.add_constant(data[X])).fit()
+    a = ma.params[X]
+    mb = sm.OLS(data[Y], sm.add_constant(data[[X, M]])).fit()
+    c_prime, b = mb.params[X], mb.params[M]
+    return a, b, c_prime, a * b, c_prime + (a * b)
+
+def bootstrap_mediation(df, X, M, Y, n_iter=1000):
+    companies = df['company'].unique()
+    boot_results = []
+    np.random.seed(42)
+    for _ in range(n_iter):
+        sample_cos = np.random.choice(companies, size=len(companies), replace=True)
+        sample_df = pd.concat([df[df['company'] == c] for c in sample_cos])
+        boot_results.append(get_mediation_stats(sample_df, X, M, Y))
+    return pd.DataFrame(boot_results, columns=['a', 'b', 'direct', 'indirect', 'total'])
+
+# 3. VISUALISATION CORRIGÉE (FOCUS DIRECT EFFECT)
+def plot_direct_effects_combined(results_dict, zone, output_dir):
+    sns.set_style("white")
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    mediators = ['rd', 'ppe']
+    
+    for i, M in enumerate(mediators):
+        if M not in results_dict: continue
+        data = results_dict[M]['direct'] # CHANGÉ ICI : FOCUS SUR DIRECT
+        ax = axes[i]
+        
+        sns.histplot(data, kde=True, color='black', alpha=0.3, ax=ax)
+        ax.axvline(x=0, color='red', linestyle='--', linewidth=1.5, label='Zero (H0)')
+        
+        low, high = data.quantile(0.025), data.quantile(0.975)
+        ax.axvspan(low, high, alpha=0.15, color='gray', label='95% Bootstrap CI')
+        
+        ax.set_title(f'Direct Effect Analysis (c\')\nPersonnel → EBIT (Mediator: {M.upper()})', fontweight='bold')
+        ax.set_xlabel('Coefficient Value')
+        
+        is_sig = not (low <= 0 <= high)
+        sig_status = "SIGNIFICANT" if is_sig else "NON-SIGNIFICANT"
+        stats_text = f'Mean: {data.mean():.4f}\nCI: [{low:.4f}, {high:.4f}]\nStatus: {sig_status}'
+        ax.text(0.05, 0.95, stats_text, transform=ax.transAxes, verticalalignment='top', 
+                bbox=dict(boxstyle='round', facecolor='white', alpha=0.8), fontsize=10)
+        ax.legend(loc='upper right')
+
+    plt.suptitle(f'Structural Diagnosis: Direct Effect Convergence - {zone}', fontsize=16, fontweight='bold')
+    plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+    plt.savefig(os.path.join(output_dir, f"Direct_Effect_Report_{zone}.pdf"))
+    plt.close()
+
+# 4. MAIN
+def main():
+    X, Y, mediators = 'employees', 'ebit', ['rd', 'ppe']
+    all_summaries = []
+
+    for zone, path in PATHS.items():
+        if not os.path.exists(path): continue
+        df_raw = pd.read_csv(path, sep=';', encoding='utf-8')
+        df_raw.columns = [c.split('(')[0].strip().lower().replace(' ', '_').replace('&', '') for c in df_raw.columns]
+        df_period = df_raw[(df_raw['fiscal_year'] >= 2015) & (df_raw['fiscal_year'] <= 2024)].copy()
+        
+        zone_plot_data = {}
+        for M in mediators:
+            df = df_period[[X, M, Y, 'company']].dropna()
+            df = df[(df[X] > 0) & (df[M] > 0)]
+            if len(df) < 30: continue
+            
+            boot_results = bootstrap_mediation(df, X, M, Y, n_iter=1000)
+            zone_plot_data[M] = boot_results
+            
+            for col in ['a', 'b', 'direct', 'indirect', 'total']:
+                l, h = boot_results[col].quantile(0.025), boot_results[col].quantile(0.975)
+                all_summaries.append({'Zone': zone, 'Mediator': M, 'Path': col, 'Estimate': boot_results[col].mean(), 
+                                      'CI_Lower': l, 'CI_Upper': h, 'Significant': not (l <= 0 <= h)})
+
+        plot_direct_effects_combined(zone_plot_data, zone, OUTPUT_DIR)
+
+    pd.DataFrame(all_summaries).to_csv(os.path.join(OUTPUT_DIR, "FINAL_MEDIATION_SUMMARY.csv"), index=False)
+    print("✅ Analysis Complete.")
+
+if __name__ == "__main__":
+    main()

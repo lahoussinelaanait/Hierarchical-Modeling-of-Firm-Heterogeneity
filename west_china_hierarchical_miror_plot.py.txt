@@ -1,0 +1,1100 @@
+# ===== COMPLETE HIERARCHICAL MLE ANALYSIS WITH MIRROR PLOT =====
+# Flexible version: choose datasets and years to compare
+# Includes ALL hierarchical classes and Google Drive mounting
+
+# ========== LIBRARY IMPORTATION ==========
+!pip install scipy numpy pandas scikit-learn matplotlib seaborn -q
+from google.colab import drive
+import pandas as pd
+import numpy as np
+from scipy.special import gammaln, logsumexp
+from scipy.stats import gamma, kstest, t, chi2, norm
+from scipy.optimize import minimize
+import warnings
+warnings.filterwarnings('ignore')
+import os
+from datetime import datetime
+import matplotlib.pyplot as plt
+from scipy.stats import gamma, t
+
+# ========== MOUNT GOOGLE DRIVE ==========
+print("=" * 80)
+print("MOUNTING GOOGLE DRIVE")
+print("=" * 80)
+drive.mount('/content/drive')
+print("Google Drive mounted successfully!")
+
+# ========== FILE PATHS ==========
+china_path = '/content/drive/MyDrive/company_china_definitif.csv'
+west_path = '/content/drive/MyDrive/company_west_312_sans_doublons.csv'
+
+# [INSÉREZ ICI TOUTES LES CLASSES MLE - IDENTIQUES À VOTRE CODE ORIGINAL]
+# StudentTMLE, GammaMixtureMLE_Validation, HierarchicalGammaMixtureMLE_Validation, 
+# TwoPartEBITModel_Hierarchical, preparer_dataframe, extract_two_block_params,
+# extract_two_part_params, two_part_density, compute_mean_from_params
+
+# ========== MLE CLASSES ==========
+print("\n" + "=" * 80)
+print("DEFINING MLE CLASSES")
+print("=" * 80)
+
+class StudentTMLE:
+    """Student t distribution for negative values"""
+    def __init__(self, max_iter=100, tol=1e-6):
+        self.max_iter = max_iter
+        self.tol = tol
+        self.nu = None
+        self.mu = None
+        self.sigma = None
+        self.logL = None
+        self.se_nu = None
+        self.se_mu = None
+        self.se_sigma = None
+        self.X_fit = None
+    
+    def _student_logpdf(self, x, nu, mu, sigma):
+        nu = max(nu, 2.1)
+        sigma = max(sigma, 1e-8)
+        const = gammaln((nu + 1) / 2) - gammaln(nu / 2) - 0.5 * np.log(np.pi * nu) - np.log(sigma)
+        return const - ((nu + 1) / 2) * np.log1p((x - mu)**2 / (nu * sigma**2))
+    
+    def fit(self, X):
+        X_clean = X[(~np.isnan(X)) & (X < 0)]
+        self.X_fit = X_clean
+        
+        if len(X_clean) < 10:
+            self.nu = 3.0
+            self.mu = np.mean(X_clean) if len(X_clean) > 1 else -1.0
+            self.sigma = np.std(X_clean) if len(X_clean) > 1 else 1.0
+            self.logL = np.sum(self._student_logpdf(X_clean, self.nu, self.mu, self.sigma))
+            return self
+        
+        mu_init = np.mean(X_clean)
+        sigma_init = np.std(X_clean)
+        nu_init = 3.0
+        
+        def neg_log_likelihood(params):
+            nu, mu, sigma = params[0], params[1], params[2]
+            if nu <= 2 or sigma <= 0:
+                return 1e10
+            log_lik = np.sum(self._student_logpdf(X_clean, nu, mu, sigma))
+            return -log_lik
+        
+        bounds = [(2.1, 50), (-1000, 0), (0.001, 1000)]
+        result = minimize(neg_log_likelihood, [nu_init, mu_init, sigma_init],
+                         method='L-BFGS-B', bounds=bounds,
+                         options={'maxiter': self.max_iter, 'ftol': self.tol})
+        
+        if result.success:
+            self.nu = max(2.1, result.x[0])
+            self.mu = result.x[1]
+            self.sigma = max(0.001, result.x[2])
+        else:
+            self.nu = 3.0
+            self.mu = np.mean(X_clean)
+            self.sigma = np.std(X_clean)
+        
+        self.logL = -neg_log_likelihood([self.nu, self.mu, self.sigma])
+        return self
+    
+    def expectation(self):
+        return self.mu if self.mu is not None else 0
+    
+    def second_moment(self):
+        if self.nu is None or self.mu is None or self.sigma is None:
+            return 0
+        if self.nu > 2:
+            return self.mu**2 + (self.sigma**2) * self.nu / (self.nu - 2)
+        else:
+            return np.inf
+    
+    def variance(self):
+        exp = self.expectation()
+        exp2 = self.second_moment()
+        return exp2 - exp**2
+    
+    def std_deviation(self):
+        return np.sqrt(self.variance())
+
+class GammaMixtureMLE_Validation:
+    """Gamma mixture with intra-block rule (BIC + KS)"""
+    def __init__(self, K_min=1, K_max=4, max_iter=200, tol=1e-6):
+        self.K_min = K_min
+        self.K_max = K_max
+        self.max_iter = max_iter
+        self.tol = tol
+        self.reg_param = 1e-8
+        self.validation_results = {}
+        self.n_components = None
+        self.alphas = None
+        self.betas = None
+        self.weights = None
+        self.logL = None
+        self.SE_alphas = None
+        self.SE_betas = None
+        self.X_fit = None
+        self.ks_pvalue = np.nan
+    
+    def _gamma_logpdf(self, x, alpha, beta):
+        x = np.maximum(x, self.reg_param)
+        alpha = max(alpha, self.reg_param)
+        beta = max(beta, self.reg_param)
+        return (alpha - 1) * np.log(x) - x/beta - alpha * np.log(beta) - gammaln(alpha)
+    
+    def _cdf_mixture(self, x):
+        cdf_val = 0
+        for k in range(self.n_components):
+            cdf_val += self.weights[k] * gamma.cdf(x, self.alphas[k], scale=self.betas[k])
+        return cdf_val
+    
+    def _run_tests_validation(self, X):
+        if len(X) < 10:
+            return {}
+        
+        ks_stat, ks_pvalue = kstest(X, self._cdf_mixture)
+        
+        n_params = 3 * self.n_components - 1
+        aic = 2 * n_params - 2 * self.logL
+        bic = np.log(len(X)) * n_params - 2 * self.logL
+        
+        X_sorted = np.sort(X)
+        n = len(X)
+        cdf_emp = np.arange(1, n + 1) / n
+        cdf_theo = self._cdf_mixture(X_sorted)
+        wasserstein = np.mean(np.abs(cdf_emp - cdf_theo))
+        
+        return {
+            'KS_statistic': ks_stat,
+            'KS_pvalue': ks_pvalue,
+            'AIC': aic,
+            'BIC': bic,
+            'Wasserstein': wasserstein,
+            'logLikelihood': self.logL,
+            'n_params': n_params
+        }
+    
+    def _fit_single_gamma_robuste(self, X, weights=None, scale_factor=1.0):
+        if weights is None:
+            weights = np.ones(len(X))
+        weights = weights / np.sum(weights)
+        
+        X_scaled = X / scale_factor
+        
+        mean_w = np.sum(weights * X_scaled)
+        var_w = np.sum(weights * (X_scaled - mean_w)**2)
+        
+        if var_w > 0:
+            alpha_init = min(max(mean_w**2 / var_w, 0.1), 500)
+            beta_init = min(max(var_w / mean_w, 0.01), 1000)
+        else:
+            alpha_init, beta_init = 2.0, mean_w/2
+        
+        def neg_log_likelihood(params):
+            alpha, beta = params[0], params[1]
+            if alpha <= 0 or beta <= 0:
+                return 1e10
+            beta_original = beta * scale_factor
+            log_lik = np.sum(weights * self._gamma_logpdf(X, alpha, beta_original))
+            return -log_lik
+        
+        bounds = [(0.05, 1000), (0.001, 5000)]
+        result = minimize(neg_log_likelihood, [alpha_init, beta_init], 
+                         method='L-BFGS-B', bounds=bounds, 
+                         options={'maxiter': 200, 'ftol': 1e-8})
+        
+        if result.success:
+            alpha = max(0.05, result.x[0])
+            beta = max(0.001, result.x[1] * scale_factor)
+            return alpha, beta, np.nan, np.nan
+        else:
+            mean_orig = np.sum(weights * X)
+            var_orig = np.sum(weights * (X - mean_orig)**2)
+            if var_orig > 0:
+                alpha = min(max(mean_orig**2 / var_orig, 0.05), 1000)
+                beta = min(max(var_orig / mean_orig, 0.001), 5000)
+            else:
+                alpha, beta = 2.0, mean_orig/2
+            return alpha, beta, np.nan, np.nan
+    
+    def _initialize_components(self, X, K):
+        if K == 1:
+            scale_factor = np.median(X) if np.median(X) > 0 else np.mean(X)
+            alpha, beta, SE_alpha, SE_beta = self._fit_single_gamma_robuste(X, scale_factor=scale_factor)
+            return np.array([alpha]), np.array([beta]), np.array([1.0]), np.array([SE_alpha]), np.array([SE_beta])
+        
+        from sklearn.cluster import KMeans
+        
+        X_log = np.log(np.maximum(X, self.reg_param))
+        
+        q25, q75 = np.percentile(X_log, [25, 75])
+        iqr = q75 - q25
+        lower_bound = q25 - 1.5 * iqr
+        upper_bound = q75 + 1.5 * iqr
+        mask = (X_log >= lower_bound) & (X_log <= upper_bound)
+        X_filtered = X[mask] if np.sum(mask) > 10 else X
+        
+        if len(X_filtered) < K * 3:
+            scale_factor = np.median(X) if np.median(X) > 0 else np.mean(X)
+            alpha, beta, SE_alpha, SE_beta = self._fit_single_gamma_robuste(X, scale_factor=scale_factor)
+            return np.array([alpha]), np.array([beta]), np.array([1.0]), np.array([SE_alpha]), np.array([SE_beta])
+        
+        X_log_filtered = np.log(np.maximum(X_filtered, self.reg_param))
+        kmeans = KMeans(n_clusters=K, random_state=42, n_init=10)
+        labels_filtered = kmeans.fit_predict(X_log_filtered.reshape(-1, 1))
+        
+        if len(X) > len(X_filtered):
+            centroids = kmeans.cluster_centers_.flatten()
+            X_log_all = np.log(np.maximum(X, self.reg_param))
+            distances = np.abs(X_log_all.reshape(-1, 1) - centroids.reshape(1, -1))
+            labels_all = np.argmin(distances, axis=1)
+        else:
+            labels_all = labels_filtered
+        
+        alphas, betas, weights, SE_alphas, SE_betas = [], [], [], [], []
+        for k in range(K):
+            X_k = X[labels_all == k]
+            if len(X_k) >= 3:
+                scale_factor_k = np.median(X_k) if np.median(X_k) > 0 else np.mean(X_k)
+                alpha_k, beta_k, SE_alpha_k, SE_beta_k = self._fit_single_gamma_robuste(X_k, scale_factor=scale_factor_k)
+                alphas.append(alpha_k)
+                betas.append(beta_k)
+                weights.append(len(X_k))
+                SE_alphas.append(SE_alpha_k)
+                SE_betas.append(SE_beta_k)
+            else:
+                scale_factor = np.median(X) if np.median(X) > 0 else np.mean(X)
+                alpha_k, beta_k, SE_alpha_k, SE_beta_k = self._fit_single_gamma_robuste(X, scale_factor=scale_factor)
+                alphas.append(alpha_k)
+                betas.append(beta_k)
+                weights.append(1)
+                SE_alphas.append(SE_alpha_k)
+                SE_betas.append(SE_beta_k)
+        
+        weights = np.array(weights) / np.sum(weights)
+        return np.array(alphas), np.array(betas), weights, np.array(SE_alphas), np.array(SE_betas)
+    
+    def _EM_iteration(self, X, alphas, betas, weights):
+        N = len(X)
+        K = len(alphas)
+        
+        log_resp = np.zeros((N, K))
+        for k in range(K):
+            log_resp[:, k] = self._gamma_logpdf(X, alphas[k], betas[k]) + np.log(max(weights[k], 1e-10))
+        
+        log_sum = logsumexp(log_resp, axis=1, keepdims=True)
+        resp = np.exp(log_resp - log_sum)
+        
+        Nk = resp.sum(axis=0)
+        weights_new = Nk / N
+        
+        alphas_new = np.zeros(K)
+        betas_new = np.zeros(K)
+        SE_alphas_new = np.zeros(K)
+        SE_betas_new = np.zeros(K)
+        
+        for k in range(K):
+            if Nk[k] > 2:
+                scale_factor = np.median(X[resp[:, k] > 0.1]) if len(X[resp[:, k] > 0.1]) > 0 else np.median(X)
+                alpha_k, beta_k, SE_alpha_k, SE_beta_k = self._fit_single_gamma_robuste(X, weights=resp[:, k], scale_factor=scale_factor)
+                alphas_new[k] = alpha_k
+                betas_new[k] = beta_k
+                SE_alphas_new[k] = SE_alpha_k
+                SE_betas_new[k] = SE_beta_k
+            else:
+                alphas_new[k] = alphas[k]
+                betas_new[k] = betas[k]
+        
+        return alphas_new, betas_new, weights_new, SE_alphas_new, SE_betas_new
+    
+    def _log_likelihood(self, X, alphas, betas, weights):
+        K = len(alphas)
+        log_probs = np.zeros((len(X), K))
+        for k in range(K):
+            log_probs[:, k] = self._gamma_logpdf(X, alphas[k], betas[k]) + np.log(max(weights[k], 1e-10))
+        return logsumexp(log_probs, axis=1).sum()
+    
+    def fit(self, X):
+        X_clean = X[(~np.isnan(X)) & (X > 0)]
+        self.X_fit = X_clean
+        
+        if len(X_clean) < 10:
+            self.n_components = 1
+            scale_factor = np.median(X_clean) if np.median(X_clean) > 0 else np.mean(X_clean)
+            alpha, beta, SE_alpha, SE_beta = self._fit_single_gamma_robuste(X_clean, scale_factor=scale_factor)
+            self.alphas = np.array([alpha])
+            self.betas = np.array([beta])
+            self.weights = np.array([1.0])
+            self.SE_alphas = np.array([SE_alpha])
+            self.SE_betas = np.array([SE_beta])
+            self.logL = self._log_likelihood(X_clean, self.alphas, self.betas, self.weights)
+            self.validation_results = self._run_tests_validation(X_clean) if len(X_clean) >= 5 else {}
+            
+            # Exposer ks_pvalue
+            if self.validation_results and 'KS_pvalue' in self.validation_results:
+                self.ks_pvalue = self.validation_results['KS_pvalue']
+            else:
+                self.ks_pvalue = np.nan
+            return self
+        
+        models = {}
+        best_bic = np.inf
+        best_model_by_bic = None
+        
+        for K in range(self.K_min, min(self.K_max, len(X_clean)//5) + 1):
+            try:
+                alphas, betas, weights, SE_alphas, SE_betas = self._initialize_components(X_clean, K)
+                
+                logL_old = -np.inf
+                for iteration in range(self.max_iter):
+                    alphas, betas, weights, SE_alphas, SE_betas = self._EM_iteration(X_clean, alphas, betas, weights)
+                    logL = self._log_likelihood(X_clean, alphas, betas, weights)
+                    
+                    if iteration > 5 and abs(logL - logL_old) < self.tol:
+                        break
+                    logL_old = logL
+                
+                n_params = 3 * K - 1
+                bic = np.log(len(X_clean)) * n_params - 2 * logL
+                
+                temp_model = type(self)(K_min=K, K_max=K)
+                temp_model.n_components = K
+                temp_model.alphas = alphas.copy()
+                temp_model.betas = betas.copy()
+                temp_model.weights = weights.copy()
+                temp_model.logL = logL
+                temp_model.validation_results = temp_model._run_tests_validation(X_clean)
+                
+                models[K] = {
+                    'K': K,
+                    'alphas': alphas.copy(),
+                    'betas': betas.copy(),
+                    'weights': weights.copy(),
+                    'logL': logL,
+                    'bic': bic,
+                    'validation': temp_model.validation_results.copy(),
+                    'ks_pvalue': temp_model.validation_results.get('KS_pvalue', np.nan),
+                    'SE_alphas': SE_alphas.copy(),
+                    'SE_betas': SE_betas.copy()
+                }
+                
+                if bic < best_bic and not np.any(alphas > 900):
+                    best_bic = bic
+                    best_model_by_bic = K
+                    
+            except Exception as e:
+                continue
+        
+        # Vérifier si des modèles ont été trouvés
+        if not models:
+            print("  ⚠ No valid model found, using single Gamma")
+            self.n_components = 1
+            scale_factor = np.median(X_clean) if np.median(X_clean) > 0 else np.mean(X_clean)
+            alpha, beta, SE_alpha, SE_beta = self._fit_single_gamma_robuste(X_clean, scale_factor=scale_factor)
+            self.alphas = np.array([alpha])
+            self.betas = np.array([beta])
+            self.weights = np.array([1.0])
+            self.SE_alphas = np.array([SE_alpha])
+            self.SE_betas = np.array([SE_beta])
+            self.logL = self._log_likelihood(X_clean, self.alphas, self.betas, self.weights)
+            self.validation_results = self._run_tests_validation(X_clean) if len(X_clean) >= 5 else {}
+            
+            # Exposer ks_pvalue
+            if self.validation_results and 'KS_pvalue' in self.validation_results:
+                self.ks_pvalue = self.validation_results['KS_pvalue']
+            else:
+                self.ks_pvalue = np.nan
+            return self
+        
+        # Sélection du meilleur K selon BIC
+        selected_K = best_model_by_bic
+        
+        # Vérifier que selected_K est valide
+        if selected_K is None or selected_K not in models:
+            print(f"  ⚠ No valid model selected, using first available")
+            available_ks = sorted(models.keys())
+            if available_ks:
+                selected_K = available_ks[0]
+                print(f"  Using K={selected_K}")
+            else:
+                print("  ⚠ No models available, using single Gamma")
+                self.n_components = 1
+                scale_factor = np.median(X_clean) if np.median(X_clean) > 0 else np.mean(X_clean)
+                alpha, beta, SE_alpha, SE_beta = self._fit_single_gamma_robuste(X_clean, scale_factor=scale_factor)
+                self.alphas = np.array([alpha])
+                self.betas = np.array([beta])
+                self.weights = np.array([1.0])
+                self.SE_alphas = np.array([SE_alpha])
+                self.SE_betas = np.array([SE_beta])
+                self.logL = self._log_likelihood(X_clean, self.alphas, self.betas, self.weights)
+                self.validation_results = self._run_tests_validation(X_clean) if len(X_clean) >= 5 else {}
+                
+                # Exposer ks_pvalue
+                if self.validation_results and 'KS_pvalue' in self.validation_results:
+                    self.ks_pvalue = self.validation_results['KS_pvalue']
+                else:
+                    self.ks_pvalue = np.nan
+                return self
+        
+        # Règle intra-bloc (BIC + KS)
+        if selected_K == 1 and 1 in models:
+            ks_k1 = models[1]['ks_pvalue']
+            
+            if ks_k1 < 0.05:
+                if 2 in models:
+                    selected_K = 2
+                    print(f"    Rule applied: BIC chose K=1 but KS={ks_k1:.3f} < 0.05 -> Selecting K=2")
+                else:
+                    print(f"    Warning: BIC chose K=1 with KS={ks_k1:.3f} < 0.05, but K=2 not available")
+                    
+            elif ks_k1 > 0.10:
+                selected_K = 1
+                print(f"    Rule applied: BIC chose K=1 with KS={ks_k1:.3f} > 0.10 -> Keeping K=1")
+                
+            else:
+                if 2 in models:
+                    ks_k2 = models[2]['ks_pvalue']
+                    if ks_k2 > 0.05:
+                        selected_K = 2
+                        print(f"    Rule applied: BIC chose K=1 with KS={ks_k1:.3f} (gray zone), K=2 has KS={ks_k2:.3f} > 0.05 -> Selecting K=2")
+                    else:
+                        selected_K = 1
+                        print(f"    Rule applied: BIC chose K=1 with KS={ks_k1:.3f} (gray zone), K=2 has KS={ks_k2:.3f} ≤ 0.05 -> Keeping K=1")
+                else:
+                    selected_K = 1
+                    print(f"    Rule applied: BIC chose K=1 with KS={ks_k1:.3f} (gray zone), K=2 not available -> Keeping K=1")
+        
+        elif selected_K in [2, 3, 4]:
+            print(f"    Rule applied: BIC chose K={selected_K} -> Keeping K={selected_K}")
+        
+        # Charger le modèle sélectionné
+        selected_model = models[selected_K]
+        
+        self.n_components = selected_K
+        self.alphas = selected_model['alphas']
+        self.betas = selected_model['betas']
+        self.weights = selected_model['weights']
+        self.SE_alphas = selected_model['SE_alphas']
+        self.SE_betas = selected_model['SE_betas']
+        self.logL = selected_model['logL']
+        self.validation_results = selected_model['validation']
+        
+        # Exposer ks_pvalue comme attribut direct
+        if self.validation_results and 'KS_pvalue' in self.validation_results:
+            self.ks_pvalue = self.validation_results['KS_pvalue']
+        else:
+            self.ks_pvalue = np.nan
+        
+        return self
+    
+    def expectation(self):
+        return np.sum(self.weights * self.alphas * self.betas)
+    
+    def second_moment(self):
+        second_moment = 0
+        for k in range(self.n_components):
+            alpha_k = self.alphas[k]
+            beta_k = self.betas[k]
+            weight_k = self.weights[k]
+            comp_second_moment = alpha_k * (alpha_k + 1) * (beta_k ** 2)
+            second_moment += weight_k * comp_second_moment
+        return second_moment
+    
+    def variance(self):
+        exp = self.expectation()
+        exp2 = self.second_moment()
+        return exp2 - exp**2
+    
+    def std_deviation(self):
+        return np.sqrt(self.variance())
+
+class HierarchicalGammaMixtureMLE_Validation:
+    """2-Block Hierarchical Model with OPTIMAL THRESHOLD"""
+    def __init__(self, seuils=None, K_min=1, K_max=4, max_iter=200, tol=1e-6):
+        self.seuils = seuils
+        self.K_min = K_min
+        self.K_max = K_max
+        self.max_iter = max_iter
+        self.tol = tol
+        self.reg_param = 1e-8
+        
+        self.prop_bloc1 = None
+        self.prop_bloc2 = None
+        self.prop_bloc3 = None
+        
+        self.mixture_bloc1 = None
+        self.mixture_bloc2 = None
+        self.mixture_bloc3 = None
+        
+        self.mean_bloc1 = None
+        self.mean_bloc2 = None
+        self.mean_bloc3 = None
+        
+        self.X_fit = None
+        
+        self.n_composantes_total = None
+        self.alphas_tous = None
+        self.betas_tous = None
+        self.weights_tous = None
+        self.logL = None
+        self.validation_results = {}
+        self.ks_pvalue = np.nan
+        self.wasserstein = np.nan
+    
+    def fit(self, X, seuils=None):
+        X_clean = X[(~np.isnan(X)) & (X > 0)]
+        self.X_fit = X_clean
+        
+        if len(X_clean) < 50:
+            print(f"  ⚠ Insufficient data: {len(X_clean)} observations")
+            return self
+        
+        if seuils is None:
+            # Optimisation du seuil entre 60% et 90%
+            best_threshold = 60
+            best_min_ks = 0
+            best_models = None
+            
+            print("  Searching optimal threshold...")
+            
+            for thresh in [60, 65, 70, 75, 80, 85, 90]:
+                cutoff = np.percentile(X_clean, thresh)
+                block1 = X_clean[X_clean <= cutoff]
+                block2 = X_clean[X_clean > cutoff]
+                
+                if len(block1) < 20 or len(block2) < 10:
+                    continue
+                
+                model1 = GammaMixtureMLE_Validation(K_min=1, K_max=4)
+                model1.fit(block1)
+                
+                model2 = GammaMixtureMLE_Validation(K_min=1, K_max=4)
+                model2.fit(block2)
+                
+                min_ks = min(model1.ks_pvalue, model2.ks_pvalue)
+                
+                ks1_str = f"{model1.ks_pvalue:.3f}(K={model1.n_components})" if not np.isnan(model1.ks_pvalue) else "nan"
+                ks2_str = f"{model2.ks_pvalue:.3f}(K={model2.n_components})" if not np.isnan(model2.ks_pvalue) else "nan"
+                print(f"    thresh={thresh}%: KS1={ks1_str}, KS2={ks2_str} → min={min_ks:.3f}")
+                
+                if min_ks > best_min_ks:
+                    best_min_ks = min_ks
+                    best_threshold = thresh
+                    best_models = (model1, model2)
+            
+            if best_models is not None:
+                self.seuils = (best_threshold, 100)
+                self.mixture_bloc1, self.mixture_bloc2 = best_models
+                self.mixture_bloc3 = None
+                
+                cutoff = np.percentile(X_clean, best_threshold)
+                block1 = X_clean[X_clean <= cutoff]
+                block2 = X_clean[X_clean > cutoff]
+                
+                self.mean_bloc1 = np.mean(block1)
+                self.mean_bloc2 = np.mean(block2)
+                self.prop_bloc1 = len(block1) / len(X_clean)
+                self.prop_bloc2 = len(block2) / len(X_clean)
+                
+                print(f"\n  → Selected threshold: {best_threshold}%")
+                print(f"    Block1: K={self.mixture_bloc1.n_components}, KS={self.mixture_bloc1.ks_pvalue:.3f}")
+                print(f"    Block2: K={self.mixture_bloc2.n_components}, KS={self.mixture_bloc2.ks_pvalue:.3f}")
+                
+                self._compute_tests(X_clean)
+            else:
+                print("  ⚠ No valid threshold found")
+                return self
+        else:
+            self.seuils = seuils
+        
+        return self
+    
+    def _compute_tests(self, X):
+        def cdf_mixture(x):
+            val = 0
+            for k in range(self.mixture_bloc1.n_components):
+                val += self.mixture_bloc1.weights[k] * self.prop_bloc1 * gamma.cdf(x, self.mixture_bloc1.alphas[k], scale=self.mixture_bloc1.betas[k])
+            for k in range(self.mixture_bloc2.n_components):
+                val += self.mixture_bloc2.weights[k] * self.prop_bloc2 * gamma.cdf(x, self.mixture_bloc2.alphas[k], scale=self.mixture_bloc2.betas[k])
+            return val
+        
+        ks_stat, self.ks_pvalue = kstest(X, cdf_mixture)
+        
+        X_sorted = np.sort(X)
+        n = len(X)
+        cdf_emp = np.arange(1, n + 1) / n
+        cdf_theo = np.array([cdf_mixture(x) for x in X_sorted])
+        self.wasserstein = np.mean(np.abs(cdf_emp - cdf_theo))
+    
+    def expectation(self):
+        e1 = self.mixture_bloc1.expectation() if self.mixture_bloc1 else 0
+        e2 = self.mixture_bloc2.expectation() if self.mixture_bloc2 else 0
+        return self.prop_bloc1 * e1 + self.prop_bloc2 * e2
+    
+    def get_structure(self):
+        return (self.mixture_bloc1.n_components, self.mixture_bloc2.n_components)
+
+class TwoPartEBITModel_Hierarchical:
+    """Two-part model with Student t for negatives and 2-block Gamma for positives"""
+    def __init__(self, K_gamma_min=1, K_gamma_max=4, seuils_positifs=None):
+        self.prob_positive = None
+        self.prob_negative = None
+        self.student_model = None
+        self.hierarchical_model = None
+        self.K_gamma_min = K_gamma_min
+        self.K_gamma_max = K_gamma_max
+        self.seuils_positifs = seuils_positifs
+        self.total_expectation = None
+    
+    def fit(self, X):
+        pos_mask = X > 0
+        neg_mask = X < 0
+        
+        n_total = len(X)
+        n_pos = np.sum(pos_mask)
+        n_neg = np.sum(neg_mask)
+        
+        self.prob_positive = n_pos / n_total if n_total > 0 else 0
+        self.prob_negative = n_neg / n_total if n_total > 0 else 0
+        
+        print(f"  Data distribution:")
+        print(f"    Negative: {n_neg} ({self.prob_negative*100:.1f}%)")
+        print(f"    Positive: {n_pos} ({self.prob_positive*100:.1f}%)")
+        
+        if n_neg >= 10:
+            X_neg = X[neg_mask]
+            self.student_model = StudentTMLE()
+            self.student_model.fit(X_neg)
+            print(f"  Student t fitted on {n_neg} negatives")
+        
+        if n_pos >= 10:
+            X_pos = X[pos_mask]
+            self.hierarchical_model = HierarchicalGammaMixtureMLE_Validation(
+                K_min=self.K_gamma_min, K_max=self.K_gamma_max,
+                seuils=self.seuils_positifs
+            )
+            self.hierarchical_model.fit(X_pos)
+            print(f"  2-Block fitted on {n_pos} positives")
+            
+            if hasattr(self.hierarchical_model, 'ks_pvalue'):
+                print(f"    KS p-value: {self.hierarchical_model.ks_pvalue:.4f}")
+                print(f"    Wasserstein: {self.hierarchical_model.wasserstein:.4f}")
+        
+        exp_neg = self.student_model.expectation() if self.student_model else 0
+        exp_pos = self.hierarchical_model.expectation() if self.hierarchical_model else 0
+        
+        self.total_expectation = self.prob_negative * exp_neg + self.prob_positive * exp_pos
+        
+        print(f"\n  E[X] = {self.prob_negative:.4f}×{exp_neg:.4f} + {self.prob_positive:.4f}×{exp_pos:.4f} = {self.total_expectation:.4f}")
+        
+        return self
+    
+    def expectation(self):
+        return self.total_expectation if self.total_expectation is not None else 0
+    
+    def variance(self):
+        if self.prob_positive is None or self.prob_negative is None:
+            return 0
+        
+        neg_exp = self.student_model.expectation() if self.student_model else 0
+        pos_exp = self.hierarchical_model.expectation() if self.hierarchical_model else 0
+        neg_var = self.student_model.variance() if self.student_model else 0
+        pos_var = self.hierarchical_model.variance() if self.hierarchical_model else 0
+        total_exp = self.expectation()
+        
+        cond_var = self.prob_negative * neg_var + self.prob_positive * pos_var
+        cond_exp_var = self.prob_negative * (neg_exp - total_exp)**2 + self.prob_positive * (pos_exp - total_exp)**2
+        
+        return cond_var + cond_exp_var
+
+# ========== DATA PREPARATION FUNCTION ==========
+def preparer_dataframe(df_original):
+    """Data preparation function"""
+    df = df_original.copy()
+    
+    print("Original columns:", df.columns.tolist())
+    
+    mapping = {}
+    for col in df.columns:
+        col_lower = col.lower().strip()
+        if 'company' in col_lower:
+            mapping[col] = 'company'
+        elif 'fiscal' in col_lower and 'year' in col_lower:
+            mapping[col] = 'year'
+        elif 'revenue' in col_lower or 'ca' in col_lower:
+            mapping[col] = 'ca'
+        elif 'ebit' in col_lower:
+            mapping[col] = 'ebit'
+        elif 'pp&e' in col_lower or 'ppe' in col_lower:
+            mapping[col] = 'ppe'
+        elif 'r&d' in col_lower or 'rd' in col_lower:
+            mapping[col] = 'rd'
+        elif 'employee' in col_lower or 'personnel' in col_lower:
+            mapping[col] = 'personnel'
+    
+    print("Mapping applied:", mapping)
+    df = df.rename(columns=mapping)
+    print("Columns after mapping:", df.columns.tolist())
+    
+    for col in ['year', 'ca', 'ebit', 'ppe', 'personnel', 'rd']:
+        if col in df.columns:
+            if col != 'year':
+                df[col] = df[col].astype(str).str.replace(' ', '', regex=False)
+                df[col] = df[col].astype(str).str.replace(',', '.', regex=False)
+                df[col] = df[col].astype(str).str.replace('[^\d.-]', '', regex=True)
+            df[col] = pd.to_numeric(df[col], errors='coerce')
+    
+    if 'year' in df.columns:
+        annees_disponibles = sorted(df['year'].dropna().unique())
+        print(f"Available years: {annees_disponibles}")
+    
+    if 'ca' in df.columns:
+        df['revenue'] = df['ca']
+        if 'ebit' in df.columns:
+            df['ebit_revenue'] = df['ebit'] / df['ca']
+    
+    return df
+
+# ========== PARAMETER EXTRACTION FUNCTIONS ==========
+def extract_two_block_params(model):
+    """Extract parameters from a HierarchicalGammaMixtureMLE_Validation model"""
+    if model is None or not hasattr(model, 'mixture_bloc1'):
+        return None
+    
+    params = {
+        'threshold': model.seuils[0] if hasattr(model, 'seuils') and model.seuils else None,
+        'block1': {
+            'prop': model.prop_bloc1,
+            'K': model.mixture_bloc1.n_components,
+            'alphas': model.mixture_bloc1.alphas.tolist(),
+            'betas': model.mixture_bloc1.betas.tolist(),
+            'weights': model.mixture_bloc1.weights.tolist()
+        },
+        'block2': {
+            'prop': model.prop_bloc2,
+            'K': model.mixture_bloc2.n_components,
+            'alphas': model.mixture_bloc2.alphas.tolist(),
+            'betas': model.mixture_bloc2.betas.tolist(),
+            'weights': model.mixture_bloc2.weights.tolist()
+        }
+    }
+    return params
+
+def extract_two_part_params(model):
+    """Extract parameters from a TwoPartEBITModel_Hierarchical model"""
+    params = {
+        'prop_neg': model.prob_negative,
+        'prop_pos': model.prob_positive,
+        'student': {
+            'nu': model.student_model.nu if model.student_model else 3.0,
+            'mu': model.student_model.mu if model.student_model else 0,
+            'sigma': model.student_model.sigma if model.student_model else 1.0
+        },
+        'positive': extract_two_block_params(model.hierarchical_model)
+    }
+    return params
+
+# ========== DENSITY RECONSTRUCTION FUNCTIONS ==========
+def two_part_density(x, params):
+    """Compute density from extracted parameters"""
+    density = np.zeros_like(x)
+    
+    # Negative part (Student's t)
+    if params['prop_neg'] > 0:
+        nu = params['student']['nu']
+        mu = params['student']['mu']
+        sigma = params['student']['sigma']
+        mask_neg = x < 0
+        density[mask_neg] += params['prop_neg'] * t.pdf(x[mask_neg], nu, mu, sigma)
+    
+    # Positive part (2-block)
+    if params['prop_pos'] > 0 and params['positive'] is not None:
+        p = params['positive']
+        prop1 = p['block1']['prop']
+        prop2 = p['block2']['prop']
+        
+        mask_pos = x > 0
+        x_pos = x[mask_pos]
+        
+        # Block 1
+        for k in range(p['block1']['K']):
+            a = p['block1']['alphas'][k]
+            b = p['block1']['betas'][k]
+            w = p['block1']['weights'][k]
+            density[mask_pos] += params['prop_pos'] * prop1 * w * gamma.pdf(x_pos, a, scale=b)
+        
+        # Block 2
+        for k in range(p['block2']['K']):
+            a = p['block2']['alphas'][k]
+            b = p['block2']['betas'][k]
+            w = p['block2']['weights'][k]
+            density[mask_pos] += params['prop_pos'] * prop2 * w * gamma.pdf(x_pos, a, scale=b)
+    
+    return density
+
+def compute_mean_from_params(params):
+    """Compute mean from extracted parameters"""
+    # Mean of negative part
+    mean_neg = params['student']['mu']
+    
+    # Mean of positive part
+    mean_pos = 0
+    if params['positive'] is not None:
+        p = params['positive']
+        
+        # Block 1 contribution
+        for k in range(p['block1']['K']):
+            mean_pos += p['block1']['prop'] * p['block1']['weights'][k] * p['block1']['alphas'][k] * p['block1']['betas'][k]
+        
+        # Block 2 contribution
+        for k in range(p['block2']['K']):
+            mean_pos += p['block2']['prop'] * p['block2']['weights'][k] * p['block2']['alphas'][k] * p['block2']['betas'][k]
+    
+    # Total mean
+    return params['prop_neg'] * mean_neg + params['prop_pos'] * mean_pos
+
+# ========== INTERACTIVE SELECTION FUNCTIONS ==========
+def select_comparison_type():
+    """Ask user what type of comparison they want"""
+    print("\n" + "=" * 80)
+    print("COMPARISON TYPE SELECTION")
+    print("=" * 80)
+    print("\nWhat type of comparison would you like?")
+    print("1. China vs China")
+    print("2. China vs West")
+    print("3. West vs West")
+    
+    while True:
+        try:
+            choice = int(input("\nEnter your choice (1, 2, or 3): "))
+            if choice in [1, 2, 3]:
+                return choice
+            else:
+                print("Please enter 1, 2, or 3")
+        except ValueError:
+            print("Please enter a valid number")
+
+def select_years(df, dataset_name):
+    """Ask user to select years from available options"""
+    available_years = sorted(df['year'].dropna().unique())
+    
+    print(f"\nAvailable years for {dataset_name}: {available_years}")
+    
+    while True:
+        try:
+            year = int(input(f"Select year for {dataset_name}: "))
+            if year in available_years:
+                return year
+            else:
+                print(f"Year {year} not available. Please choose from {available_years}")
+        except ValueError:
+            print("Please enter a valid year")
+
+def get_dataset_and_years(choice):
+    """Get the appropriate datasets and years based on user choice"""
+    
+    # Load data first
+    print("\nLoading data...")
+    df_china_raw = pd.read_csv(china_path, delimiter=';')
+    df_china = preparer_dataframe(df_china_raw)
+    
+    df_west_raw = pd.read_csv(west_path, delimiter=';')
+    df_west = preparer_dataframe(df_west_raw)
+    
+    if choice == 1:  # China vs China
+        print("\n" + "=" * 50)
+        print("CHINA VS CHINA COMPARISON")
+        print("=" * 50)
+        
+        year1 = select_years(df_china, "China (first dataset)")
+        year2 = select_years(df_china, "China (second dataset)")
+        
+        dataset1_name = f"China {year1}"
+        dataset2_name = f"China {year2}"
+        
+        df1 = df_china[df_china['year'] == year1].copy()
+        df2 = df_china[df_china['year'] == year2].copy()
+        
+    elif choice == 2:  # China vs West
+        print("\n" + "=" * 50)
+        print("CHINA VS WEST COMPARISON")
+        print("=" * 50)
+        
+        year1 = select_years(df_china, "China")
+        year2 = select_years(df_west, "West")
+        
+        dataset1_name = f"China {year1}"
+        dataset2_name = f"West {year2}"
+        
+        df1 = df_china[df_china['year'] == year1].copy()
+        df2 = df_west[df_west['year'] == year2].copy()
+        
+    else:  # West vs West
+        print("\n" + "=" * 50)
+        print("WEST VS WEST COMPARISON")
+        print("=" * 50)
+        
+        year1 = select_years(df_west, "West (first dataset)")
+        year2 = select_years(df_west, "West (second dataset)")
+        
+        dataset1_name = f"West {year1}"
+        dataset2_name = f"West {year2}"
+        
+        df1 = df_west[df_west['year'] == year1].copy()
+        df2 = df_west[df_west['year'] == year2].copy()
+    
+    return df1, df2, dataset1_name, dataset2_name
+
+def fit_model(data, name):
+    """Fit the hierarchical model to data"""
+    print(f"\n   {name} - EBIT/Revenue:")
+    data_clean = data['ebit_revenue'].dropna().values
+    print(f"   Data points: {len(data_clean)}")
+    
+    if len(data_clean) >= 30:
+        model = TwoPartEBITModel_Hierarchical(K_gamma_min=1, K_gamma_max=3)
+        model.fit(data_clean)
+        params = extract_two_part_params(model)
+        print(f"   ✓ Model fitted")
+        if params['positive']:
+            struct = params['positive']
+            print(f"     Structure: ({struct['block1']['K']},{struct['block2']['K']})")
+            print(f"     Threshold: {struct['threshold']}%")
+        return model, params
+    else:
+        print(f"   ✗ Insufficient data: {len(data_clean)} observations")
+        return None, None
+
+# ========== MAIN EXECUTION ==========
+print("\n" + "=" * 80)
+print("FLEXIBLE MIRROR EFFECT ANALYSIS")
+print("=" * 80)
+
+# ===== GET USER CHOICES =====
+comparison_type = select_comparison_type()
+df1, df2, name1, name2 = get_dataset_and_years(comparison_type)
+
+# ===== RUN HIERARCHICAL MODELS =====
+print("\n" + "=" * 80)
+print(f"RUNNING HIERARCHICAL MODELS: {name1} vs {name2}")
+print("=" * 80)
+
+# Fit first dataset
+print("\n1. Fitting first dataset...")
+model1, params1 = fit_model(df1, name1)
+
+# Fit second dataset
+print("\n2. Fitting second dataset...")
+model2, params2 = fit_model(df2, name2)
+
+# ===== COMPUTE DENSITIES AND CREATE PLOT =====
+if params1 and params2 and params1['positive'] and params2['positive']:
+    print("\n3. Computing densities...")
+    
+    # Determine x-axis range based on both datasets
+    data1 = df1['ebit_revenue'].dropna().values
+    data2 = df2['ebit_revenue'].dropna().values
+    x_min = min(np.percentile(data1, 1), np.percentile(data2, 1), -0.5)
+    x_max = max(np.percentile(data1, 99), np.percentile(data2, 99), 1.0)
+    x = np.linspace(x_min, x_max, 1000)
+    
+    y1 = two_part_density(x, params1)
+    y2 = two_part_density(x, params2)
+    print("   ✓ Densities computed")
+    
+    # ===== COMPUTE 80TH PERCENTILE OF SECOND DATASET =====
+    print(f"\n4. Computing 80th percentile of {name2}...")
+    np.random.seed(42)
+    n_samples = 10000
+    samples2 = []
+    
+    for _ in range(n_samples):
+        if np.random.random() < params2['prop_neg']:
+            s = t.rvs(params2['student']['nu'], 
+                      params2['student']['mu'], 
+                      params2['student']['sigma'])
+        else:
+            p = params2['positive']
+            if np.random.random() < p['block1']['prop']:
+                block = p['block1']
+                k = np.random.choice(block['K'], p=block['weights'])
+                s = gamma.rvs(block['alphas'][k], scale=block['betas'][k])
+            else:
+                block = p['block2']
+                k = np.random.choice(block['K'], p=block['weights'])
+                s = gamma.rvs(block['alphas'][k], scale=block['betas'][k])
+        samples2.append(s)
+    
+    threshold_80 = np.percentile(samples2, 80)
+    print(f"   ✓ 80th percentile = {threshold_80:.3f}")
+    
+    # ===== COMPUTE MEANS =====
+    mean1 = compute_mean_from_params(params1)
+    mean2 = compute_mean_from_params(params2)
+    print(f"\n5. Model means:")
+    print(f"   {name1}: {mean1:.3f}")
+    print(f"   {name2}: {mean2:.3f}")
+    
+    # ===== CREATE MIRROR PLOT =====
+    print(f"\n6. Creating mirror plot: {name1} vs {name2}...")
+    plt.figure(figsize=(12, 7))
+    
+    # Choose colors based on datasets
+    color1 = 'black' if 'China' in name1 else 'darkblue'
+    color2 = 'gray' if 'China' in name2 else 'darkred'
+    linestyle1 = '-' if 'China' in name1 else '--'
+    linestyle2 = '--' if 'China' in name2 else '-'
+    
+    # Densities
+    plt.plot(x, y1, linestyle=linestyle1, color=color1, linewidth=2.5, 
+             label=f'{name1} (mean = {mean1:.3f})')
+    
+    plt.plot(x, y2, linestyle=linestyle2, color=color2, linewidth=2.5, 
+             label=f'{name2} (mean = {mean2:.3f})')
+    
+    # Zone of interest (based on second dataset's tail)
+    plt.axvspan(threshold_80, x_max, alpha=0.1, color='gray', 
+                label=f'Top 20% tail of {name2}')
+    
+    # Labels and title
+    plt.xlabel('EBIT/Revenue', fontsize=12)
+    plt.ylabel('Density', fontsize=12)
+    plt.title(f'Mirror Effect Analysis: {name1} vs {name2}', 
+              fontsize=14, fontweight='bold')
+    
+    # Legend and grid
+    plt.legend(loc='upper right', fontsize=10)
+    plt.grid(True, alpha=0.3, linestyle=':', color='gray')
+    
+    # Add vertical line at 0
+    plt.axvline(x=0, color='black', linestyle=':', alpha=0.5, linewidth=1)
+    
+    # Add structure information
+    struct1 = f"({params1['positive']['block1']['K']},{params1['positive']['block2']['K']})"
+    struct2 = f"({params2['positive']['block1']['K']},{params2['positive']['block2']['K']})"
+    info_text = f'{name1} structure: {struct1}\n{name2} structure: {struct2}'
+    plt.text(0.98, 0.98, info_text, transform=plt.gca().transAxes, 
+             fontsize=9, verticalalignment='top', horizontalalignment='right',
+             bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+    
+    # Save
+    os.makedirs('/content/drive/MyDrive/figures', exist_ok=True)
+    
+    # Create filename based on comparison
+    name1_short = name1.replace(' ', '_')
+    name2_short = name2.replace(' ', '_')
+    filename = f'mirror_{name1_short}_vs_{name2_short}'
+    
+    plt.tight_layout()
+    plt.savefig(f'/content/drive/MyDrive/figures/{filename}.pdf', dpi=300)
+    plt.savefig(f'/content/drive/MyDrive/figures/{filename}.png', dpi=150)
+    print(f"   ✓ Plot saved to Google Drive/figures/{filename}.png")
+    
+    print("\n" + "=" * 80)
+    print(f"ANALYSIS COMPLETE: {name1} vs {name2}")
+    print("=" * 80)
+    
+    plt.show()
+else:
+    print("\n" + "=" * 80)
+    print("ANALYSIS FAILED: Insufficient data or invalid models for one or both datasets")
+    print("=" * 80)
